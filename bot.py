@@ -450,7 +450,8 @@ async def health(request):
 
 async def main():
     global pool
-    pool = await asyncpg.create_pool(DB_URL, max_size=5, statement_cache_size=0)
+    pool = await asyncpg.create_pool(
+        DB_URL, min_size=1, max_size=5, statement_cache_size=0)
     async with pool.acquire() as c:
         await c.execute("""create table if not exists accounts(
             id serial primary key, email text not null,
