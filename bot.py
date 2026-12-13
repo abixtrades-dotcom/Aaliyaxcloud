@@ -3,6 +3,7 @@ import re
 import asyncio
 import html
 import logging
+from datetime import datetime, timezone
 
 import asyncpg
 from aiohttp import web
@@ -35,12 +36,21 @@ ICON = {k[5:]: v.strip() for k, v in os.environ.items()
         if k.startswith("ICON_") and v.strip()}
 USE_ICONS = True
 
+PAGE_SIZE = 8            # accounts per page in the picker
+PW_LIFETIME = 30         # seconds before a revealed password deletes itself
+PICK_ACTIONS = {"marksold", "markavail", "password", "delete"}
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher()
 pool = None
-pending = {}  # per-owner state, keyed by user id
+pending = {}   # per-owner state, keyed by user id
+tasks = set()  # keeps background tasks alive
 
 
+# ---------------------------------------------------------------
+# Helpers: owners, icons, buttons
+# ---------------------------------------------------------------
 def is_admin(m: Message) -> bool:
     return m.from_user is not None and m.from_user.id in ADMIN_IDS
 
@@ -77,9 +87,20 @@ def menu():
             [btn("Password", "primary", "PASSWORD"),
              btn("Delete", "danger", "DELETE"),
              btn("Cancel", "success", "CANCEL")],
+            [btn("Search", "primary", "SEARCH"),
+             btn("Stats", "success", "STATS")],
         ],
         resize_keyboard=True,
         input_field_placeholder="Pick a tool...",
+    )
+
+
+def confirm_kb():
+    return ReplyKeyboardMarkup(
+        keyboard=[[btn("Confirm Delete", "danger", "DELETE"),
+                   btn("Keep", "success", "TICK")]],
+        resize_keyboard=True,
+        input_field_placeholder="Sure?",
     )
 
 
@@ -92,8 +113,18 @@ def row_btn(r):
     return KeyboardButton(text=f"#{r['id']} {mark} {r['email']}")
 
 
-def picker(rows):
-    keyboard = [[row_btn(r)] for r in rows[:90]]
+def picker(rows, page):
+    pages = max(1, -(-len(rows) // PAGE_SIZE))
+    page = min(max(page, 0), pages - 1)
+    chunk = rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    keyboard = [[row_btn(r)] for r in chunk]
+    nav = []
+    if page > 0:
+        nav.append(btn("◀ Prev", "primary", "PREV"))
+    if page < pages - 1:
+        nav.append(btn("Next ▶", "primary", "NEXT"))
+    if nav:
+        keyboard.append(nav)
     keyboard.append([btn("Cancel", "success", "CANCEL")])
     return ReplyKeyboardMarkup(
         keyboard=keyboard,
@@ -102,11 +133,61 @@ def picker(rows):
     )
 
 
-def line(r):
+# ---------------------------------------------------------------
+# Helpers: text formatting
+# ---------------------------------------------------------------
+def ago(ts):
+    if not ts:
+        return ""
+    secs = int((datetime.now(timezone.utc) - ts).total_seconds())
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if secs >= n:
+            return f"{secs // n}{unit} ago"
+    return "just now"
+
+
+def line(r, age=False):
     mark = em("CROSS", "❌") if r["sold"] else em("TICK", "✅")
-    return f"{mark} #{r['id']} {html.escape(r['email'])}"
+    s = f"{mark} <b>#{r['id']}</b> <code>{html.escape(r['email'])}</code>"
+    if age and r["sold"] and r["sold_at"]:
+        s += f" · <i>sold {ago(r['sold_at'])}</i>"
+    return s
 
 
+def dash_text(total, avail, sold):
+    return (f"{em('STATS', '📊')} <b>{total}</b> total  ·  "
+            f"{em('TICK', '✅')} <b>{avail}</b> available  ·  "
+            f"{em('CROSS', '❌')} <b>{sold}</b> sold")
+
+
+def chunk_lines(lines, limit=3500):
+    out, cur, size = [], [], 0
+    for ln in lines:
+        if size + len(ln) + 1 > limit and cur:
+            out.append("\n".join(cur))
+            cur, size = [], 0
+        cur.append(ln)
+        size += len(ln) + 1
+    if cur:
+        out.append("\n".join(cur))
+    return out
+
+
+def schedule_delete(msg, delay):
+    async def _later():
+        await asyncio.sleep(delay)
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+    t = asyncio.create_task(_later())
+    tasks.add(t)
+    t.add_done_callback(tasks.discard)
+
+
+# ---------------------------------------------------------------
+# Helpers: sending and database
+# ---------------------------------------------------------------
 async def send(m, text, kb=None):
     """Send a message. If Telegram rejects the custom emoji, retry without them."""
     global USE_ICONS
@@ -122,31 +203,71 @@ async def send(m, text, kb=None):
             USE_ICONS = False
 
 
-async def fetch(where=""):
+async def fetch(where="", *args, order="id", limit=None):
+    sql = f"select * from accounts {where} order by {order}"
+    if limit:
+        sql += f" limit {int(limit)}"
     async with pool.acquire() as c:
-        return await c.fetch(f"select * from accounts {where} order by id")
+        return await c.fetch(sql, *args)
 
 
-async def show(m, rows):
+async def counts():
+    async with pool.acquire() as c:
+        r = await c.fetchrow(
+            "select count(*) as total, "
+            "count(*) filter (where sold) as sold from accounts")
+    total, sold = r["total"], r["sold"]
+    return total, total - sold, sold
+
+
+async def reply_with_dash(m, body_fn):
+    t, a, s = await counts()
+    await send(m, lambda: f"{body_fn()}\n\n{dash_text(t, a, s)}", menu)
+
+
+async def show(m, rows, title, age=False):
+    t, a, s = await counts()
     if not rows:
-        return await send(m, lambda: f"{em('EMPTY', '📭')} Nothing here.", menu)
-    await send(m, lambda: "\n".join(line(r) for r in rows), menu)
+        return await send(
+            m, lambda: f"{em('EMPTY', '📭')} Nothing here.\n\n{dash_text(t, a, s)}", menu)
+    chunks = chunk_lines([line(r, age) for r in rows])
+    last = len(chunks) - 1
+    for i, ch in enumerate(chunks):
+        def body(ch=ch, i=i):
+            head = f"<b>{title}</b> · {len(rows)}\n\n" if i == 0 else ""
+            foot = f"\n\n{dash_text(t, a, s)}" if i == last else ""
+            return head + ch + foot
+        await send(m, body, menu)
+
+
+async def send_picker(m, st, rows):
+    pages = max(1, -(-len(rows) // PAGE_SIZE))
+    st["page"] = min(max(st["page"], 0), pages - 1)
+    page = st["page"]
+    await send(
+        m,
+        lambda: f"{st['prompt']()}\n<i>Page {page + 1} of {pages}</i>",
+        lambda: picker(rows, page))
 
 
 async def choose(m, uid, action, where, prompt):
     rows = await fetch(where)
     if not rows:
         return await send(m, lambda: f"{em('EMPTY', '📭')} Nothing to choose.", menu)
-    pending[uid] = action
-    await send(m, prompt, lambda: picker(rows))
+    st = {"action": action, "where": where, "page": 0, "prompt": prompt}
+    pending[uid] = st
+    await send_picker(m, st, rows)
 
 
+# ---------------------------------------------------------------
+# Handlers
+# ---------------------------------------------------------------
 @dp.message(Command("start"))
 async def start(m: Message):
     if not is_admin(m):
         return
     pending.pop(m.from_user.id, None)
-    await send(m, lambda: f"{em('READY', '⚡')} Inventory ready.", menu)
+    await reply_with_dash(m, lambda: f"{em('READY', '⚡')} <b>Inventory ready.</b>")
 
 
 @dp.message(F.text)
@@ -155,26 +276,48 @@ async def router(m: Message):
         return
     uid = m.from_user.id
     t = m.text.strip()
+    state = pending.get(uid) or {}
+    action = state.get("action")
 
-    if t == "Cancel":
+    if t == "Cancel" or (t == "Keep" and action == "confirm_delete"):
         pending.pop(uid, None)
         return await send(m, lambda: f"{em('CANCELLED', '🚫')} Cancelled.", menu)
 
     if t == "Available":
         pending.pop(uid, None)
-        return await show(m, await fetch("where sold=false"))
+        return await show(m, await fetch("where sold=false"), "Available")
 
     if t == "Sold":
         pending.pop(uid, None)
-        return await show(m, await fetch("where sold=true"))
+        return await show(m, await fetch("where sold=true"), "Sold", age=True)
 
     if t == "All":
         pending.pop(uid, None)
-        return await show(m, await fetch())
+        return await show(m, await fetch(), "All accounts", age=True)
+
+    if t == "Stats":
+        pending.pop(uid, None)
+        total, avail, sold = await counts()
+        recent = await fetch("where sold=true and sold_at is not null",
+                             order="sold_at desc", limit=3)
+
+        def body():
+            s = dash_text(total, avail, sold)
+            if recent:
+                s += "\n\n<b>Recently sold</b>\n" + "\n".join(
+                    line(r, age=True) for r in recent)
+            return s
+        return await send(m, body, menu)
+
+    if t == "Search":
+        pending[uid] = {"action": "search"}
+        return await send(m, lambda: f"{em('SEARCH', '🔎')} Type part of an email.")
 
     if t == "Add":
-        pending[uid] = "add"
-        return await send(m, lambda: f"{em('ADD', '➕')} Send: email password")
+        pending[uid] = {"action": "add"}
+        return await send(
+            m, lambda: f"{em('ADD', '➕')} Send: email password\n"
+                       f"<i>Send several lines to add many at once.</i>")
 
     if t == "Mark Sold":
         return await choose(m, uid, "marksold", "where sold=false",
@@ -192,54 +335,111 @@ async def router(m: Message):
         return await choose(m, uid, "delete", "",
                             lambda: f"{em('DELETE', '🗑')} Delete which one?")
 
-    state = pending.get(uid)
+    if t in ("◀ Prev", "Next ▶") and action in PICK_ACTIONS:
+        state["page"] += 1 if t.startswith("Next") else -1
+        return await send_picker(m, state, await fetch(state["where"]))
 
-    if state == "add":
-        parts = t.split(maxsplit=1)
-        if len(parts) != 2:
-            return await send(m, "Send: email password")
-        enc = fernet.encrypt(parts[1].encode()).decode()
+    if t == "Confirm Delete" and action == "confirm_delete":
+        i = state["id"]
+        pending.pop(uid, None)
         async with pool.acquire() as c:
-            row = await c.fetchrow(
-                "insert into accounts(email, password, sold) "
-                "values($1, $2, false) returning *", parts[0], enc)
+            await c.execute("delete from accounts where id=$1", i)
+        return await reply_with_dash(m, lambda: f"{em('DELETED', '🗑')} Deleted #{i}")
+
+    if action == "search":
+        pending.pop(uid, None)
+        needle = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows = await fetch("where email ilike $1", f"%{needle}%")
+        return await show(m, rows, f"Search: {html.escape(t[:40])}", age=True)
+
+    if action == "add":
+        entries, bad = [], []
+        for raw in t.splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            parts = raw.split(maxsplit=1)
+            if len(parts) != 2 or not EMAIL_RE.match(parts[0]):
+                bad.append(parts[0][:40])
+                continue
+            entries.append((parts[0].lower(), parts[1]))
+        if not entries:
+            return await send(m, "Send: email password (one per line)")
+
+        added, dupes = [], []
+        async with pool.acquire() as c:
+            for email, pw in entries:
+                if await c.fetchval(
+                        "select 1 from accounts where lower(email)=$1", email):
+                    dupes.append(email)
+                    continue
+                enc = fernet.encrypt(pw.encode()).decode()
+                row = await c.fetchrow(
+                    "insert into accounts(email, password, sold) "
+                    "values($1, $2, false) returning *", email, enc)
+                added.append(row)
         pending.pop(uid, None)
         try:
             await m.delete()  # remove the message containing the password
         except Exception:
             pass
-        return await send(m, lambda: f"{em('ADDED', '➕')} Added\n{line(row)}", menu)
+
+        def body():
+            s = f"{em('ADDED', '➕')} Added <b>{len(added)}</b>"
+            if added:
+                s += "\n" + "\n".join(line(r) for r in added)
+            if dupes:
+                s += "\n\n<i>Skipped duplicates:</i> " + ", ".join(
+                    html.escape(d) for d in dupes)
+            if bad:
+                s += "\n<i>Skipped invalid:</i> " + ", ".join(
+                    html.escape(b) for b in bad)
+            return s
+        return await reply_with_dash(m, body)
 
     found = re.match(r"^#(\d+)", t)
-    if state in ("marksold", "markavail", "password", "delete") and found:
+    if action in PICK_ACTIONS and found:
         i = int(found.group(1))
+
+        if action == "delete":
+            rows = await fetch("where id=$1", i)
+            if not rows:
+                pending.pop(uid, None)
+                return await send(m, "Not found.", menu)
+            row = rows[0]
+            pending[uid] = {"action": "confirm_delete", "id": i}
+            return await send(
+                m, lambda: f"{em('DELETE', '🗑')} <b>Delete this account?</b>\n\n{line(row)}",
+                confirm_kb)
+
         pending.pop(uid, None)
         async with pool.acquire() as c:
-            if state in ("marksold", "markavail"):
+            if action in ("marksold", "markavail"):
                 row = await c.fetchrow(
-                    "update accounts set sold=$1 where id=$2 returning *",
-                    state == "marksold", i)
-                if row:
-                    return await send(
-                        m, lambda: f"{em('UPDATED', '🔄')} Updated\n{line(row)}", menu)
-                return await send(m, "Not found.", menu)
-
-            if state == "password":
-                row = await c.fetchrow("select * from accounts where id=$1", i)
+                    "update accounts set sold=$1::boolean, "
+                    "sold_at=case when $1::boolean then now() else null end "
+                    "where id=$2 returning *", action == "marksold", i)
                 if not row:
                     return await send(m, "Not found.", menu)
-                try:
-                    pw = fernet.decrypt(row["password"].encode()).decode()
-                except Exception:
-                    return await send(m, "Could not decrypt this entry.", menu)
-                return await send(
-                    m,
-                    lambda: (f"{em('PASSWORD', '🔑')} {html.escape(row['email'])}\n"
-                             f"<tg-spoiler>{html.escape(pw)}</tg-spoiler>"),
-                    menu)
+                return await reply_with_dash(
+                    m, lambda: f"{em('UPDATED', '🔄')} Updated\n{line(row, age=True)}")
 
-            await c.execute("delete from accounts where id=$1", i)
-        return await send(m, lambda: f"{em('DELETED', '🗑')} Deleted #{i}", menu)
+            row = await c.fetchrow("select * from accounts where id=$1", i)
+        if not row:
+            return await send(m, "Not found.", menu)
+        try:
+            pw = fernet.decrypt(row["password"].encode()).decode()
+        except Exception:
+            return await send(m, "Could not decrypt this entry.", menu)
+        msg = await send(
+            m,
+            lambda: (f"{em('PASSWORD', '🔑')} <code>{html.escape(row['email'])}</code>\n"
+                     f"<tg-spoiler>{html.escape(pw)}</tg-spoiler>\n"
+                     f"<i>This message deletes itself in {PW_LIFETIME}s.</i>"),
+            menu)
+        if msg:
+            schedule_delete(msg, PW_LIFETIME)
+        return
 
     await send(m, "Pick a tool.", menu)
 
@@ -250,11 +450,16 @@ async def health(request):
 
 async def main():
     global pool
-    pool = await asyncpg.create_pool(DB_URL)
+    pool = await asyncpg.create_pool(DB_URL, max_size=5, statement_cache_size=0)
     async with pool.acquire() as c:
         await c.execute("""create table if not exists accounts(
             id serial primary key, email text not null,
             password text not null, sold boolean default false)""")
+        await c.execute(
+            "alter table accounts add column if not exists "
+            "created_at timestamptz default now()")
+        await c.execute(
+            "alter table accounts add column if not exists sold_at timestamptz")
 
     app = web.Application()
     app.router.add_get("/", health)
