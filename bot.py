@@ -1,4 +1,9 @@
-import os, re, asyncio, html, logging
+import os
+import re
+import asyncio
+import html
+import logging
+
 import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -12,9 +17,18 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("inventory")
 
 TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
 DB_URL = os.environ["DATABASE_URL"]
 fernet = Fernet(os.environ["FERNET_KEY"].encode())
+
+# ---------------------------------------------------------------
+# OWNERS
+# Set ADMIN_IDS in Render, e.g.  ADMIN_IDS=111111111,222222222,333333333
+# (falls back to the old single ADMIN_ID if ADMIN_IDS is not set)
+# ---------------------------------------------------------------
+_raw_admins = os.environ.get("ADMIN_IDS") or os.environ.get("ADMIN_ID", "")
+ADMIN_IDS = {int(x) for x in _raw_admins.split(",") if x.strip()}
+if not ADMIN_IDS:
+    raise RuntimeError("Set ADMIN_IDS (comma separated Telegram user IDs)")
 
 # ICON_AVAILABLE=123 becomes ICON["AVAILABLE"] = "123"
 ICON = {k[5:]: v.strip() for k, v in os.environ.items()
@@ -24,7 +38,11 @@ USE_ICONS = True
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher()
 pool = None
-pending = {}
+pending = {}  # per-owner state, keyed by user id
+
+
+def is_admin(m: Message) -> bool:
+    return m.from_user is not None and m.from_user.id in ADMIN_IDS
 
 
 def eid(name):
@@ -125,7 +143,7 @@ async def choose(m, uid, action, where, prompt):
 
 @dp.message(Command("start"))
 async def start(m: Message):
-    if m.from_user.id != ADMIN_ID:
+    if not is_admin(m):
         return
     pending.pop(m.from_user.id, None)
     await send(m, lambda: f"{em('READY', '⚡')} Inventory ready.", menu)
@@ -133,35 +151,43 @@ async def start(m: Message):
 
 @dp.message(F.text)
 async def router(m: Message):
-    uid = m.from_user.id
-    if uid != ADMIN_ID:
+    if not is_admin(m):
         return
+    uid = m.from_user.id
     t = m.text.strip()
 
     if t == "Cancel":
         pending.pop(uid, None)
         return await send(m, lambda: f"{em('CANCELLED', '🚫')} Cancelled.", menu)
+
     if t == "Available":
         pending.pop(uid, None)
         return await show(m, await fetch("where sold=false"))
+
     if t == "Sold":
         pending.pop(uid, None)
         return await show(m, await fetch("where sold=true"))
+
     if t == "All":
         pending.pop(uid, None)
         return await show(m, await fetch())
+
     if t == "Add":
         pending[uid] = "add"
         return await send(m, lambda: f"{em('ADD', '➕')} Send: email password")
+
     if t == "Mark Sold":
         return await choose(m, uid, "marksold", "where sold=false",
                             lambda: f"{em('MARKSOLD', '❌')} Which one is sold?")
+
     if t == "Mark Available":
         return await choose(m, uid, "markavail", "where sold=true",
                             lambda: f"{em('MARKAVAIL', '✅')} Which one is available again?")
+
     if t == "Password":
         return await choose(m, uid, "password", "",
                             lambda: f"{em('PASSWORD', '🔑')} Show which password?")
+
     if t == "Delete":
         return await choose(m, uid, "delete", "",
                             lambda: f"{em('DELETE', '🗑')} Delete which one?")
@@ -175,11 +201,11 @@ async def router(m: Message):
         enc = fernet.encrypt(parts[1].encode()).decode()
         async with pool.acquire() as c:
             row = await c.fetchrow(
-                "insert into accounts(email,password,sold) "
-                "values($1,$2,false) returning *", parts[0], enc)
+                "insert into accounts(email, password, sold) "
+                "values($1, $2, false) returning *", parts[0], enc)
         pending.pop(uid, None)
         try:
-            await m.delete()
+            await m.delete()  # remove the message containing the password
         except Exception:
             pass
         return await send(m, lambda: f"{em('ADDED', '➕')} Added\n{line(row)}", menu)
@@ -197,6 +223,7 @@ async def router(m: Message):
                     return await send(
                         m, lambda: f"{em('UPDATED', '🔄')} Updated\n{line(row)}", menu)
                 return await send(m, "Not found.", menu)
+
             if state == "password":
                 row = await c.fetchrow("select * from accounts where id=$1", i)
                 if not row:
@@ -210,6 +237,7 @@ async def router(m: Message):
                     lambda: (f"{em('PASSWORD', '🔑')} {html.escape(row['email'])}\n"
                              f"<tg-spoiler>{html.escape(pw)}</tg-spoiler>"),
                     menu)
+
             await c.execute("delete from accounts where id=$1", i)
         return await send(m, lambda: f"{em('DELETED', '🗑')} Deleted #{i}", menu)
 
@@ -227,13 +255,14 @@ async def main():
         await c.execute("""create table if not exists accounts(
             id serial primary key, email text not null,
             password text not null, sold boolean default false)""")
+
     app = web.Application()
     app.router.add_get("/", health)
     runner = web.AppRunner(app)
     await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0",
-                      int(os.environ.get("PORT", 8080))).start()
-    log.info("Bot started with %d icon IDs", len(ICON))
+    await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 8080))).start()
+
+    log.info("Bot started with %d icon IDs and %d owners", len(ICON), len(ADMIN_IDS))
     await dp.start_polling(bot)
 
 
