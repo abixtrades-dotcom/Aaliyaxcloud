@@ -555,4 +555,109 @@ async def router(m: Message):
             else:
                 note = None if t in ("-", "") else t[:200]
                 row = await c.fetchrow(
-                    "update acco
+                    "update accounts set note=$1 where id=$2 returning *", note, i)
+        pending.pop(uid, None)
+        if not row:
+            return await send(m, "Not found.", menu)
+        return await reply_with_dash(
+            m, lambda: f"{em('SAVED', '💾')} Saved\n\n{card(row)}")
+
+    found = re.match(r"^#(\d+)", t)
+    if action in PICK_ACTIONS and found:
+        i = int(found.group(1))
+        rows = await fetch("where id=$1", i)
+        if not rows:
+            pending.pop(uid, None)
+            return await send(m, "Not found.", menu)
+        row = rows[0]
+
+        if action == "delete":
+            pending[uid] = {"action": "confirm_delete", "id": i}
+            return await send(
+                m, lambda: f"{em('DELETE', '🗑')} <b>Delete this account?</b>\n\n{card(row)}",
+                confirm_kb)
+
+        if action == "edit":
+            pending[uid] = {"action": "edit_menu", "id": i}
+            return await send(
+                m, lambda: f"{em('EDIT', '✏️')} <b>Edit account</b>\n\n{card(row)}",
+                edit_kb)
+
+        if action in ("marksold", "markavail"):
+            async with pool.acquire() as c:
+                row = await c.fetchrow(
+                    "update accounts set sold=$1::boolean, "
+                    "sold_at=case when $1::boolean then now() else null end "
+                    "where id=$2 returning *", action == "marksold", i)
+            if not row:
+                pending.pop(uid, None)
+                return await send(m, "Not found.", menu)
+            rows = await fetch(state["where"])
+            if not rows:
+                pending.pop(uid, None)
+                return await reply_with_dash(
+                    m, lambda: f"{em('UPDATED', '🔄')} Updated\n\n{card(row)}\n\n"
+                               f"<i>Nothing left to mark.</i>")
+            total, avail, sold = await counts()
+            pages = max(1, -(-len(rows) // PAGE_SIZE))
+            state["page"] = min(state["page"], pages - 1)
+            page = state["page"]
+            return await send(
+                m,
+                lambda: (f"{em('UPDATED', '🔄')} Updated\n\n{card(row)}\n\n"
+                         f"{dash_text(total, avail, sold)}\n\n"
+                         f"<i>Pick another, or tap Done.</i>"),
+                lambda: picker(rows, page, "Done"))
+
+        pending.pop(uid, None)
+
+        try:
+            pw = fernet.decrypt(row["password"].encode()).decode()
+        except Exception:
+            return await send(m, "Could not decrypt this entry.", menu)
+        msg = await send(
+            m,
+            lambda: (f"{em('PASSWORD', '🔑')} <code>{html.escape(row['email'])}</code>\n"
+                     f"<tg-spoiler>{html.escape(pw)}</tg-spoiler>\n"
+                     f"<i>This message deletes itself in {PW_LIFETIME}s.</i>"),
+            menu)
+        if msg:
+            schedule_delete(msg, PW_LIFETIME)
+        return
+
+    await send(m, "Pick a tool.", menu)
+
+
+async def health(request):
+    return web.Response(text="ok")
+
+
+async def main():
+    global pool
+    pool = await asyncpg.create_pool(
+        DB_URL, min_size=1, max_size=5, statement_cache_size=0)
+    async with pool.acquire() as c:
+        await c.execute("""create table if not exists accounts(
+            id serial primary key, email text not null,
+            password text not null, sold boolean default false)""")
+        await c.execute(
+            "alter table accounts add column if not exists "
+            "created_at timestamptz default now()")
+        await c.execute(
+            "alter table accounts add column if not exists sold_at timestamptz")
+        await c.execute(
+            "alter table accounts add column if not exists note text")
+    await counts()
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 8080))).start()
+
+    log.info("Bot started with %d icon IDs and %d owners", len(ICON), len(ADMIN_IDS))
+    await dp.start_polling(bot)
+
+
+asyncio.run(main())
+  
