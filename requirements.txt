@@ -1,4 +1,4 @@
-aiogram==3.13.1
+aiogram>=3.25
 asyncpg
 cryptography
 aiohttp
