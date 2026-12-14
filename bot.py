@@ -5,6 +5,7 @@ import csv
 import asyncio
 import html
 import logging
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 
 import asyncpg
@@ -53,7 +54,11 @@ dp = Dispatcher()
 pool = None
 pending = {}   # per-owner state, keyed by user id
 tasks = set()  # keeps background tasks alive
-STATS = {"total": 0, "avail": 0, "sold": 0}  # cache used for live button counts
+STATS = {}  # per-owner cache used for live button counts
+CUR = ContextVar("owner", default=0)  # the owner whose message is being handled
+_ids = [int(x) for x in _raw_admins.split(",") if x.strip()]
+# existing accounts from before personal spaces go to this owner
+LEGACY_OWNER = int(os.environ.get("LEGACY_OWNER_ID") or os.environ.get("ADMIN_ID") or _ids[0])
 
 
 # ---------------------------------------------------------------
@@ -84,7 +89,7 @@ def btn(text, style, name):
 
 
 def menu():
-    s = STATS
+    s = STATS.get(CUR.get(), {"total": 0, "avail": 0, "sold": 0})
     return ReplyKeyboardMarkup(
         keyboard=[
             [btn(f"Available · {s['avail']}", "primary", "AVAILABLE"),
@@ -279,6 +284,9 @@ async def send(m, text, kb=None):
 
 
 async def fetch(where="", *args, order="id", limit=None):
+    owner = CUR.get()
+    where = (f"{where} and " if where else "where ") + f"owner_id=${len(args) + 1}"
+    args = (*args, owner)
     sql = f"select * from accounts {where} order by {order}"
     if limit:
         sql += f" limit {int(limit)}"
@@ -290,9 +298,10 @@ async def counts():
     async with pool.acquire() as c:
         r = await c.fetchrow(
             "select count(*) as total, "
-            "count(*) filter (where sold) as sold from accounts")
+            "count(*) filter (where sold) as sold from accounts "
+            "where owner_id=$1", CUR.get())
     total, sold = r["total"], r["sold"]
-    STATS.update(total=total, avail=total - sold, sold=sold)
+    STATS[CUR.get()] = {"total": total, "avail": total - sold, "sold": sold}
     return total, total - sold, sold
 
 
@@ -356,6 +365,7 @@ EDIT_PROMPTS = {
 async def start(m: Message):
     if not is_admin(m):
         return
+    CUR.set(m.from_user.id)
     pending.pop(m.from_user.id, None)
     name = m.from_user.first_name
     await reply_with_dash(
@@ -367,6 +377,7 @@ async def router(m: Message):
     if not is_admin(m):
         return
     uid = m.from_user.id
+    CUR.set(uid)
     t = m.text.strip()
     cmd = re.sub(r"\s*·\s*\d+$", "", t)  # "Available · 8" becomes "Available"
     state = pending.get(uid) or {}
@@ -469,7 +480,7 @@ async def router(m: Message):
         i = state["id"]
         pending.pop(uid, None)
         async with pool.acquire() as c:
-            await c.execute("delete from accounts where id=$1", i)
+            await c.execute("delete from accounts where id=$1 and owner_id=$2", i, uid)
         return await reply_with_dash(m, lambda: f"{em('DELETED', '🗑')} Deleted #{i}")
 
     if cmd in EDIT_PROMPTS and action == "edit_menu":
@@ -502,13 +513,14 @@ async def router(m: Message):
         async with pool.acquire() as c:
             for email, pw in entries:
                 if await c.fetchval(
-                        "select 1 from accounts where lower(email)=$1", email):
+                        "select 1 from accounts where lower(email)=$1 and owner_id=$2",
+                        email, uid):
                     dupes.append(email)
                     continue
                 enc = fernet.encrypt(pw.encode()).decode()
                 row = await c.fetchrow(
-                    "insert into accounts(email, password, sold) "
-                    "values($1, $2, false) returning *", email, enc)
+                    "insert into accounts(email, password, sold, owner_id) "
+                    "values($1, $2, false, $3) returning *", email, enc, uid)
                 added.append(row)
         pending.pop(uid, None)
         try:
@@ -538,126 +550,7 @@ async def router(m: Message):
                     return await send(m, "That doesn't look like an email. Try again.",
                                       lambda: cancel_kb("new email"))
                 if await c.fetchval(
-                        "select 1 from accounts where lower(email)=$1 and id<>$2",
-                        new, i):
+                        "select 1 from accounts where lower(email)=$1 and id<>$2 and owner_id=$3",
+                        new, i, uid):
                     return await send(m, "Another account already uses that email.",
-                                      lambda: cancel_kb("new email"))
-                row = await c.fetchrow(
-                    "update accounts set email=$1 where id=$2 returning *", new, i)
-            elif action == "edit_pw":
-                enc = fernet.encrypt(t.encode()).decode()
-                row = await c.fetchrow(
-                    "update accounts set password=$1 where id=$2 returning *", enc, i)
-                try:
-                    await m.delete()  # remove the message containing the password
-                except Exception:
-                    pass
-            else:
-                note = None if t in ("-", "") else t[:200]
-                row = await c.fetchrow(
-                    "update accounts set note=$1 where id=$2 returning *", note, i)
-        pending.pop(uid, None)
-        if not row:
-            return await send(m, "Not found.", menu)
-        return await reply_with_dash(
-            m, lambda: f"{em('SAVED', '💾')} Saved\n\n{card(row)}")
-
-    found = re.match(r"^#(\d+)", t)
-    if action in PICK_ACTIONS and found:
-        i = int(found.group(1))
-        rows = await fetch("where id=$1", i)
-        if not rows:
-            pending.pop(uid, None)
-            return await send(m, "Not found.", menu)
-        row = rows[0]
-
-        if action == "delete":
-            pending[uid] = {"action": "confirm_delete", "id": i}
-            return await send(
-                m, lambda: f"{em('DELETE', '🗑')} <b>Delete this account?</b>\n\n{card(row)}",
-                confirm_kb)
-
-        if action == "edit":
-            pending[uid] = {"action": "edit_menu", "id": i}
-            return await send(
-                m, lambda: f"{em('EDIT', '✏️')} <b>Edit account</b>\n\n{card(row)}",
-                edit_kb)
-
-        if action in ("marksold", "markavail"):
-            async with pool.acquire() as c:
-                row = await c.fetchrow(
-                    "update accounts set sold=$1::boolean, "
-                    "sold_at=case when $1::boolean then now() else null end "
-                    "where id=$2 returning *", action == "marksold", i)
-            if not row:
-                pending.pop(uid, None)
-                return await send(m, "Not found.", menu)
-            rows = await fetch(state["where"])
-            if not rows:
-                pending.pop(uid, None)
-                return await reply_with_dash(
-                    m, lambda: f"{em('UPDATED', '🔄')} Updated\n\n{card(row)}\n\n"
-                               f"<i>Nothing left to mark.</i>")
-            total, avail, sold = await counts()
-            pages = max(1, -(-len(rows) // PAGE_SIZE))
-            state["page"] = min(state["page"], pages - 1)
-            page = state["page"]
-            return await send(
-                m,
-                lambda: (f"{em('UPDATED', '🔄')} Updated\n\n{card(row)}\n\n"
-                         f"{dash_text(total, avail, sold)}\n\n"
-                         f"<i>Pick another, or tap Done.</i>"),
-                lambda: picker(rows, page, "Done"))
-
-        pending.pop(uid, None)
-
-        try:
-            pw = fernet.decrypt(row["password"].encode()).decode()
-        except Exception:
-            return await send(m, "Could not decrypt this entry.", menu)
-        msg = await send(
-            m,
-            lambda: (f"{em('PASSWORD', '🔑')} <code>{html.escape(row['email'])}</code>\n"
-                     f"<tg-spoiler>{html.escape(pw)}</tg-spoiler>\n"
-                     f"<i>This message deletes itself in {PW_LIFETIME}s.</i>"),
-            menu)
-        if msg:
-            schedule_delete(msg, PW_LIFETIME)
-        return
-
-    await send(m, "Pick a tool.", menu)
-
-
-async def health(request):
-    return web.Response(text="ok")
-
-
-async def main():
-    global pool
-    pool = await asyncpg.create_pool(
-        DB_URL, min_size=1, max_size=5, statement_cache_size=0)
-    async with pool.acquire() as c:
-        await c.execute("""create table if not exists accounts(
-            id serial primary key, email text not null,
-            password text not null, sold boolean default false)""")
-        await c.execute(
-            "alter table accounts add column if not exists "
-            "created_at timestamptz default now()")
-        await c.execute(
-            "alter table accounts add column if not exists sold_at timestamptz")
-        await c.execute(
-            "alter table accounts add column if not exists note text")
-    await counts()
-
-    app = web.Application()
-    app.router.add_get("/", health)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 8080))).start()
-
-    log.info("Bot started with %d icon IDs and %d owners", len(ICON), len(ADMIN_IDS))
-    await dp.start_polling(bot)
-
-
-asyncio.run(main())
-  
+                    
